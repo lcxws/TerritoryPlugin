@@ -17,7 +17,7 @@ softdepend:
 
 把 TerritoryPlugin 的 release jar 加入你的工程 classpath（本插件未发布到 Maven 仓库）：
 
-- Gradle：`compileOnly files('libs/TerritoryPlugin-1.7.0-beta.jar')`
+- Gradle：`compileOnly files('libs/TerritoryPlugin-1.8.0.jar')`
 - Maven：将 jar 用 `mvn install:install-file` 装入本地仓库后以 `provided` 引用
 
 ---
