@@ -1,7 +1,14 @@
 package com.lcxws.territory.manager;
 
+import com.lcxws.territory.BlockAccess;
+import com.lcxws.territory.BlockKey;
+import com.lcxws.territory.BlockRule;
+import com.lcxws.territory.GreetingTier;
+import com.lcxws.territory.InteractionLink;
+import com.lcxws.territory.Module;
 import com.lcxws.territory.Territory;
 import com.lcxws.territory.TerritoryPlugin;
+import com.lcxws.territory.VisitorMessage;
 import com.lcxws.territory.api.TerritoryInfo;
 import com.lcxws.territory.api.event.TerritoryClaimEvent;
 import com.lcxws.territory.api.event.TerritoryDeleteEvent;
@@ -13,12 +20,14 @@ import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
 import org.bukkit.Location;
 import org.bukkit.OfflinePlayer;
+import org.bukkit.World;
 import org.bukkit.entity.Player;
 
 import java.io.File;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -44,6 +53,14 @@ public class TerritoryManager {
     private final Map<UUID, String> nameCache = new HashMap<>();
     /** 启用领地的世界 */
     private Set<String> enabledWorlds = new HashSet<>();
+    /** 源方块 -> 交互链接列表（同一源方块可能被多个领地各自绑定） */
+    private final Map<BlockKey, List<InteractionLink>> linkIndex = new HashMap<>();
+    /** 链接 ID -> 链接（GUI / API / 定时关门任务使用） */
+    private final Map<UUID, InteractionLink> linksById = new HashMap<>();
+    /** 主人 UUID -> 访客留言（按时间升序，末尾为最新） */
+    private final Map<UUID, List<VisitorMessage>> mailboxes = new HashMap<>();
+    /** 留言冷却：发送者 -> 主人 -> 上次发送时间戳 */
+    private final Map<UUID, Map<UUID, Long>> mailCooldowns = new HashMap<>();
 
     /** SQL 存储（SQLite / MySQL） */
     private SqlStorage storage;
@@ -51,6 +68,8 @@ public class TerritoryManager {
     private final Set<UUID> dirtyIds = new HashSet<>();
     /** 待从库中删除的领地 id */
     private final Set<UUID> removedIds = new HashSet<>();
+    /** 留言箱有变化的主人 id（按主人整体重建留言） */
+    private final Set<UUID> dirtyMailboxes = new HashSet<>();
     /** 名字缓存是否有变化 */
     private boolean namesDirty;
 
@@ -136,7 +155,7 @@ public class TerritoryManager {
 
     /* ========================= 购买 / 放弃 ========================= */
 
-    /** 购买脚下区块。成功返回 null，失败返回错误 key（可带 ":参数" 后缀） */
+    /** 购买脚下区块。成功返回 null，失败返回已向玩家发送的提示后的 true（此处用错误 key 列表区分） */
     public String claim(Player player) {
         String world = player.getWorld().getName();
         if (!isWorldEnabled(world)) return "world-disabled";
@@ -264,6 +283,13 @@ public class TerritoryManager {
         for (Territory t : territories.values()) {
             if (t.getOwner().equals(owner) && t.getWorld().equals(world)) old.add(t);
         }
+        // 链接先摘出来，等新区块归属确定后按目标区块重新挂回对应领地。
+        // 这样拆分时链接会跟着目标区块走，放弃目标区块时链接会被丢弃。
+        List<InteractionLink> oldLinks = new ArrayList<>();
+        for (Territory t : old) oldLinks.addAll(t.getLinks());
+        // 方块交互权限同理：规则跟随目标方块所在区块迁移
+        List<BlockRule> oldRules = new ArrayList<>();
+        for (Territory t : old) oldRules.addAll(t.getBlockRules().values());
         Map<Long, UUID> idx = chunkIndex.get(world);
 
         // 3. 为每个旧领地指定“归属分量”：优先含传送点的分量，否则含区块最多的分量
@@ -337,10 +363,18 @@ public class TerritoryManager {
                 rep.getBlacklist().clear();
                 rep.getPurchased().clear();
                 rep.getEnabled().clear();
+                rep.getLinks().clear();
+                rep.getBlockRules().clear();
             }
             for (Territory t : overlapping) {
                 rep.getWhitelist().addAll(t.getWhitelist());
                 rep.getBlacklist().addAll(t.getBlacklist());
+                // 留言合并：代表领地已设置的等级优先，其余从同分量的旧领地补齐
+                for (GreetingTier tier : GreetingTier.values()) {
+                    if (!rep.hasGreeting(tier) && t.hasGreeting(tier)) {
+                        rep.setGreeting(tier, t.getGreeting(tier));
+                    }
+                }
             }
             // 模块只从“归属此分量”的旧领地继承
             for (Territory t : old) {
@@ -361,6 +395,25 @@ public class TerritoryManager {
             dirtyIds.add(rep.getId());
             for (Long c : comp) idx.put(c, rep.getId());
         }
+
+        // 5. 链接按目标区块的新归属重新挂载；目标已不在该主人任何领地内则丢弃
+        for (InteractionLink link : oldLinks) {
+            BlockKey target = link.getTarget();
+            Territory targetT = getAt(target.getWorld(), target.getChunkX(), target.getChunkZ());
+            if (targetT == null || !targetT.getOwner().equals(owner)) continue;
+            link.setTerritoryId(targetT.getId());
+            targetT.getLinks().add(link);
+        }
+        rebuildLinkIndex();
+
+        // 6. 方块交互权限跟随方块所在区块；方块已不在该主人的领地内则丢弃
+        for (BlockRule rule : oldRules) {
+            BlockKey key = rule.getBlock();
+            Territory targetT = getAt(key.getWorld(), key.getChunkX(), key.getChunkZ());
+            if (targetT == null || !targetT.getOwner().equals(owner)) continue;
+            rule.setTerritoryId(targetT.getId());
+            targetT.getBlockRules().putIfAbsent(key, rule);
+        }
     }
 
     /** 删除整个领地（管理命令用，无退款） */
@@ -374,9 +427,130 @@ public class TerritoryManager {
         if (idx != null) {
             for (Long c : t.getChunks()) idx.remove(c);
         }
+        removeLinksOf(t);
         territories.remove(t.getId());
         removedIds.add(t.getId());
         fireDeleteEvent(t);
+    }
+
+    /* ========================= 交互链接 ========================= */
+
+    /** 右键源方块时待处理的链接；没有链接返回空列表 */
+    public List<InteractionLink> linksAt(BlockKey source) {
+        List<InteractionLink> list = linkIndex.get(source);
+        return list != null ? Collections.unmodifiableList(list) : Collections.emptyList();
+    }
+
+    public List<InteractionLink> linksOf(Territory t) {
+        return t != null ? Collections.unmodifiableList(t.getLinks()) : Collections.emptyList();
+    }
+
+    public InteractionLink linkById(UUID id) {
+        return linksById.get(id);
+    }
+
+    public int linkCount(Territory t) {
+        return t != null ? t.getLinks().size() : 0;
+    }
+
+    /** 新增链接；同一领地内同一个源方块只允许一条（防止重复触发） */
+    public boolean addLink(Territory t, InteractionLink link) {
+        if (t == null || link == null) return false;
+        for (InteractionLink existing : t.getLinks()) {
+            if (existing.getSource().equals(link.getSource())) return false;
+        }
+        link.setTerritoryId(t.getId());
+        t.getLinks().add(link);
+        indexLink(link);
+        markDirty(t);
+        return true;
+    }
+
+    public boolean removeLink(InteractionLink link) {
+        if (link == null) return false;
+        Territory t = territories.get(link.getTerritoryId());
+        if (t != null) t.getLinks().remove(link);
+        unindexLink(link);
+        markDirty(t);
+        return t != null;
+    }
+
+    public void removeLinksOf(Territory t) {
+        if (t == null) return;
+        for (InteractionLink link : new ArrayList<>(t.getLinks())) {
+            unindexLink(link);
+        }
+        t.getLinks().clear();
+        markDirty(t);
+    }
+
+    /** 目标方块被破坏时删除所有指向它的链接 */
+    public void removeLinksTargeting(BlockKey target) {
+        if (target == null) return;
+        List<InteractionLink> remove = new ArrayList<>();
+        for (InteractionLink link : linksById.values()) {
+            if (link.getTarget().equals(target)) remove.add(link);
+        }
+        for (InteractionLink link : remove) {
+            removeLink(link);
+        }
+    }
+
+    /* ========================= 单方块交互权限 ========================= */
+
+    public int blockRuleCount(Territory t) {
+        return t != null ? t.getBlockRules().size() : 0;
+    }
+
+    /** 新增方块权限；同一方块在同一个领地内只允许一条 */
+    public boolean addBlockRule(Territory t, BlockRule rule) {
+        if (t == null || rule == null) return false;
+        if (t.getBlockRules().containsKey(rule.getBlock())) return false;
+        t.putBlockRule(rule);
+        markDirty(t);
+        return true;
+    }
+
+    public boolean removeBlockRule(Territory t, BlockRule rule) {
+        if (t == null || rule == null) return false;
+        if (t.removeBlockRule(rule.getBlock()) == null) return false;
+        markDirty(t);
+        return true;
+    }
+
+    /** 方块被破坏时清掉它的交互权限 */
+    public void removeBlockRulesAt(BlockKey key) {
+        if (key == null) return;
+        Territory t = getAt(key.getWorld(), key.getChunkX(), key.getChunkZ());
+        if (t != null && t.removeBlockRule(key) != null) markDirty(t);
+    }
+
+    /** 重建索引：载入数据、领地合并/拆分/删除后调用 */
+    public void rebuildLinkIndex() {
+        linkIndex.clear();
+        linksById.clear();
+        for (Territory t : territories.values()) {
+            for (InteractionLink link : t.getLinks()) {
+                link.setTerritoryId(t.getId());
+                indexLink(link);
+            }
+        }
+    }
+
+    private void indexLink(InteractionLink link) {
+        if (link == null || link.getSource() == null) return;
+        linksById.put(link.getId(), link);
+        linkIndex.computeIfAbsent(link.getSource(), k -> new ArrayList<>()).add(link);
+    }
+
+    private void unindexLink(InteractionLink link) {
+        if (link == null) return;
+        linksById.remove(link.getId(), link);
+        List<InteractionLink> list = linkIndex.get(link.getSource());
+        if (list != null) {
+            list.remove(link);
+            if (list.isEmpty()) linkIndex.remove(link.getSource());
+        }
     }
 
     /** 管理命令：移除领地中的单个区块（无退款，走合并/拆分逻辑） */
@@ -420,7 +594,7 @@ public class TerritoryManager {
 
     /**
      * 圈入一个区块：不做经济与数量限制检查（调用方负责），区块已被任何人占领时返回 null。
-     * 相邻自动合并照常生效；成功后触发 TerritoryClaimEvent（脏数据由 recompute 标记）。
+     * 相邻自动合并照常生效；成功后触发 TerritoryClaimEvent。
      */
     public Territory addChunk(UUID owner, String world, int chunkX, int chunkZ) {
         if (owner == null || world == null) return null;
@@ -517,6 +691,168 @@ public class TerritoryManager {
         return new HashSet<>(nameCache.keySet());
     }
 
+    /* ========================= 访客留言（留言箱） ========================= */
+
+    public boolean mailEnabled() {
+        return plugin.getConfig().getBoolean("mailbox.enabled", true);
+    }
+
+    private List<VisitorMessage> mailbox(UUID owner) {
+        return mailboxes.computeIfAbsent(owner, k -> new ArrayList<>());
+    }
+
+    /** 主人收到的全部留言（只读视图，按时间升序） */
+    public List<VisitorMessage> mailboxOf(UUID owner) {
+        if (owner == null) return Collections.emptyList();
+        List<VisitorMessage> box = mailboxes.get(owner);
+        return box != null ? Collections.unmodifiableList(box) : Collections.emptyList();
+    }
+
+    public int mailCount(UUID owner) {
+        List<VisitorMessage> box = mailboxes.get(owner);
+        return box != null ? box.size() : 0;
+    }
+
+    public int unreadCount(UUID owner) {
+        List<VisitorMessage> box = mailboxes.get(owner);
+        if (box == null) return 0;
+        int n = 0;
+        for (VisitorMessage message : box) {
+            if (!message.isRead()) n++;
+        }
+        return n;
+    }
+
+    /**
+     * 在领地 t 内给领主留言。
+     *
+     * @return null 表示成功；否则为错误消息 key（可带 ":" 参数）
+     */
+    public String sendMessage(Player sender, Territory t, String text) {
+        if (!mailEnabled()) return "msg-disabled";
+        if (sender == null || t == null) return "msg-need-other-territory";
+        if (t.isOwner(sender.getUniqueId())) return "msg-self";
+        if (t.isBlacklisted(sender.getUniqueId())) return "msg-blacklisted";
+
+        String content = text != null ? text.trim() : "";
+        if (content.isEmpty()) return "msg-invalid";
+        int maxLength = Math.max(1, plugin.getConfig().getInt("mailbox.max-length", 120));
+        if (content.length() > maxLength) return "msg-too-long:" + maxLength;
+
+        int maxMail = plugin.getConfig().getInt("mailbox.max-per-owner", 50);
+        List<VisitorMessage> box = mailbox(t.getOwner());
+        if (maxMail > 0 && box.size() >= maxMail) return "msg-mailbox-full:" + maxMail;
+
+        int cooldown = Math.max(0, plugin.getConfig().getInt("mailbox.cooldown-seconds", 60));
+        long now = System.currentTimeMillis();
+        if (cooldown > 0) {
+            Map<UUID, Long> perOwner = mailCooldowns.computeIfAbsent(sender.getUniqueId(), k -> new HashMap<>());
+            Long last = perOwner.get(t.getOwner());
+            if (last != null && now - last < cooldown * 1000L) {
+                long remain = (cooldown * 1000L - (now - last) + 999) / 1000;
+                return "msg-cooldown:" + remain;
+            }
+        }
+
+        Location loc = sender.getLocation();
+        VisitorMessage message = VisitorMessage.create(t, sender.getUniqueId(),
+                nameFor(sender.getUniqueId()), content,
+                loc.getBlockX(), loc.getBlockY(), loc.getBlockZ());
+        box.add(message);
+        if (cooldown > 0) {
+            mailCooldowns.computeIfAbsent(sender.getUniqueId(), k -> new HashMap<>()).put(t.getOwner(), now);
+        }
+        markMailboxDirty(t.getOwner());
+
+        // 主人在线时立即送达（视为已读），离线则等上线提醒
+        Player owner = Bukkit.getPlayer(t.getOwner());
+        if (owner != null && owner.isOnline()) {
+            plugin.getMessages().sendText(owner, plugin.getMessages().raw("msg-received"),
+                    "%player%", message.getSenderName(),
+                    "%territory%", message.territoryLabel(),
+                    "%text%", message.getText());
+            message.setRead(true);
+            markMailboxDirty(t.getOwner());
+        }
+        return null;
+    }
+
+    public boolean setMessageRead(UUID owner, VisitorMessage message, boolean read) {
+        if (owner == null || message == null) return false;
+        List<VisitorMessage> box = mailboxes.get(owner);
+        if (box == null || !box.contains(message)) return false;
+        if (message.isRead() == read) return false;
+        message.setRead(read);
+        markMailboxDirty(owner);
+        return true;
+    }
+
+    public boolean deleteMessage(UUID owner, VisitorMessage message) {
+        if (owner == null || message == null) return false;
+        List<VisitorMessage> box = mailboxes.get(owner);
+        if (box == null || !box.remove(message)) return false;
+        markMailboxDirty(owner);
+        return true;
+    }
+
+    /** 全部标为已读，返回变更条数 */
+    public int markAllRead(UUID owner) {
+        List<VisitorMessage> box = mailboxes.get(owner);
+        if (box == null) return 0;
+        int changed = 0;
+        for (VisitorMessage message : box) {
+            if (!message.isRead()) {
+                message.setRead(true);
+                changed++;
+            }
+        }
+        if (changed > 0) markMailboxDirty(owner);
+        return changed;
+    }
+
+    /** 清理已读留言，返回清理条数 */
+    public int clearRead(UUID owner) {
+        List<VisitorMessage> box = mailboxes.get(owner);
+        if (box == null) return 0;
+        int before = box.size();
+        box.removeIf(VisitorMessage::isRead);
+        int changed = before - box.size();
+        if (changed > 0) markMailboxDirty(owner);
+        return changed;
+    }
+
+    /** 玩家上线：送达最近的未读留言，剩余未读给出总数提示 */
+    public void deliverMailOnJoin(Player owner) {
+        if (!mailEnabled() || owner == null) return;
+        List<VisitorMessage> box = mailboxes.get(owner.getUniqueId());
+        if (box == null || box.isEmpty()) return;
+
+        List<VisitorMessage> unread = new ArrayList<>();
+        for (VisitorMessage message : box) {
+            if (!message.isRead()) unread.add(message);
+        }
+        if (unread.isEmpty()) return;
+        unread.sort(Comparator.comparingLong(VisitorMessage::getCreatedAt));
+
+        int max = Math.max(0, plugin.getConfig().getInt("mailbox.deliver-on-join-max", 3));
+        int delivered = 0;
+        for (VisitorMessage message : unread) {
+            if (delivered >= max) break;
+            plugin.getMessages().sendText(owner, plugin.getMessages().raw("msg-received"),
+                    "%player%", message.getSenderName(),
+                    "%territory%", message.territoryLabel(),
+                    "%text%", message.getText());
+            message.setRead(true);
+            delivered++;
+        }
+        if (delivered > 0) markMailboxDirty(owner.getUniqueId());
+
+        int remain = unreadCount(owner.getUniqueId());
+        if (remain > 0) {
+            plugin.getMessages().send(owner, "msg-join-header", "%count%", String.valueOf(remain));
+        }
+    }
+
     /* ========================= 存储生命周期 ========================= */
 
     /** 初始化 SQL 存储并载入数据；失败返回 false（调用方应禁用插件） */
@@ -534,12 +870,17 @@ public class TerritoryManager {
     /* ========================= 持久化（SQL 增量写入） ========================= */
 
     public boolean isDirty() {
-        return !dirtyIds.isEmpty() || !removedIds.isEmpty() || namesDirty;
+        return !dirtyIds.isEmpty() || !removedIds.isEmpty()
+                || !dirtyMailboxes.isEmpty() || namesDirty;
     }
 
-    /** 标记单个领地为待写库（名单、模块、传送点等原地修改后调用） */
+    /** 标记单个领地为待写库（名单、模块、传送点、链接、方块权限等原地修改后调用） */
     public void markDirty(Territory t) {
         if (t != null) dirtyIds.add(t.getId());
+    }
+
+    private void markMailboxDirty(UUID owner) {
+        if (owner != null) dirtyMailboxes.add(owner);
     }
 
     /** 待保存批次：主线程构建快照，异步线程写库 */
@@ -547,15 +888,18 @@ public class TerritoryManager {
         final List<SqlStorage.TerritoryRow> rows;
         final Set<UUID> removed;
         final Map<UUID, String> names;
+        final Map<UUID, List<VisitorMessage>> mailboxes;
 
-        SaveBatch(List<SqlStorage.TerritoryRow> rows, Set<UUID> removed, Map<UUID, String> names) {
+        SaveBatch(List<SqlStorage.TerritoryRow> rows, Set<UUID> removed,
+                  Map<UUID, String> names, Map<UUID, List<VisitorMessage>> mailboxes) {
             this.rows = rows;
             this.removed = removed;
             this.names = names;
+            this.mailboxes = mailboxes;
         }
 
         boolean isEmpty() {
-            return rows.isEmpty() && removed.isEmpty() && names.isEmpty();
+            return rows.isEmpty() && removed.isEmpty() && names.isEmpty() && mailboxes.isEmpty();
         }
     }
 
@@ -568,10 +912,16 @@ public class TerritoryManager {
         }
         Set<UUID> removed = new HashSet<>(removedIds);
         Map<UUID, String> names = namesDirty ? new HashMap<>(nameCache) : Collections.emptyMap();
+        Map<UUID, List<VisitorMessage>> boxes = new HashMap<>();
+        for (UUID owner : dirtyMailboxes) {
+            List<VisitorMessage> box = mailboxes.get(owner);
+            boxes.put(owner, box != null ? new ArrayList<>(box) : Collections.emptyList());
+        }
         dirtyIds.clear();
         removedIds.clear();
+        dirtyMailboxes.clear();
         namesDirty = false;
-        return new SaveBatch(rows, removed, names);
+        return new SaveBatch(rows, removed, names, boxes);
     }
 
     /** 异步延迟保存：主线程做行快照，异步事务写库（仅脏数据） */
@@ -580,7 +930,7 @@ public class TerritoryManager {
         SaveBatch batch = buildBatch();
         if (batch.isEmpty()) return;
         Bukkit.getScheduler().runTaskAsynchronously(plugin,
-                () -> storage.save(batch.rows, batch.removed, batch.names));
+                () -> storage.save(batch.rows, batch.removed, batch.names, batch.mailboxes));
     }
 
     /** 关服时的同步保存 */
@@ -588,7 +938,7 @@ public class TerritoryManager {
         if (storage == null) return;
         SaveBatch batch = buildBatch();
         if (batch.isEmpty()) return;
-        storage.save(batch.rows, batch.removed, batch.names);
+        storage.save(batch.rows, batch.removed, batch.names, batch.mailboxes);
     }
 
     /** 载入全部数据；数据库为空时自动导入旧版 territories.yml */
@@ -597,24 +947,31 @@ public class TerritoryManager {
         chunkIndex.clear();
         ownerChunks.clear();
         nameCache.clear();
+        linkIndex.clear();
+        linksById.clear();
+        mailboxes.clear();
+        mailCooldowns.clear();
         dirtyIds.clear();
         removedIds.clear();
+        dirtyMailboxes.clear();
         namesDirty = false;
 
         List<Territory> loaded = new ArrayList<>();
         Map<UUID, String> names = new HashMap<>();
-        storage.load(loaded, names);
+        Map<UUID, List<VisitorMessage>> boxes = new HashMap<>();
+        storage.load(loaded, names, boxes);
         nameCache.putAll(names);
 
         // 首次迁移：数据库为空时导入旧版 YAML（原文件保留，确认无误后可手动删除）
         if (loaded.isEmpty() && plugin.getConfig().getBoolean("storage.import-yaml-if-empty", true)) {
             File legacy = new File(plugin.getDataFolder(), "territories.yml");
             if (legacy.exists()) {
-                int n = YamlImporter.importFrom(plugin, legacy, loaded, nameCache);
+                int n = YamlImporter.importFrom(plugin, legacy, loaded, nameCache, boxes);
                 if (n > 0) {
                     plugin.getLogger().info("已从 territories.yml 导入 " + n
-                            + " 个领地到数据库（原文件保留，确认无误后可手动删除）。");
+                            + " 个领地（含进入留言 / 方块权限 / 交互链接 / 留言箱）到数据库（原文件保留，确认无误后可手动删除）。");
                     for (Territory t : loaded) dirtyIds.add(t.getId());
+                    dirtyMailboxes.addAll(boxes.keySet());
                     namesDirty = true;
                 }
             }
@@ -628,6 +985,12 @@ public class TerritoryManager {
                     .computeIfAbsent(t.getWorld(), k -> new HashSet<>())
                     .addAll(t.getChunks());
         }
+        for (Map.Entry<UUID, List<VisitorMessage>> e : boxes.entrySet()) {
+            List<VisitorMessage> box = new ArrayList<>(e.getValue());
+            box.sort(Comparator.comparingLong(VisitorMessage::getCreatedAt));
+            mailboxes.put(e.getKey(), box);
+        }
+        rebuildLinkIndex();
 
         // 导入的数据立即写库（异步），避免导入后关服前未落库
         if (isDirty()) saveAsync();
@@ -637,3 +1000,4 @@ public class TerritoryManager {
         return Collections.unmodifiableSet(enabledWorlds);
     }
 }
+

@@ -2,8 +2,13 @@ package com.lcxws.territory;
 
 import org.bukkit.Location;
 
+import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
@@ -21,6 +26,12 @@ public class Territory {
     private final Set<UUID> blacklist = new HashSet<>();
     private final Set<Module> purchased = EnumSet.noneOf(Module.class);
     private final Set<Module> enabled = EnumSet.noneOf(Module.class);
+    /** 交互链接：源方块可以在领地外，目标方块必须在本领地内 */
+    private final List<InteractionLink> links = new ArrayList<>();
+    /** 分级进入留言：白名单 / 普通访客 / 黑名单（未设置的等级回退到默认提示） */
+    private final Map<GreetingTier, String> greetings = new EnumMap<>(GreetingTier.class);
+    /** 单方块交互权限：方块坐标 -> 规则（按插入顺序展示） */
+    private final Map<BlockKey, BlockRule> blockRules = new LinkedHashMap<>();
     private Location tpPoint;
     private long created;
 
@@ -61,6 +72,56 @@ public class Territory {
 
     public Set<Module> getEnabled() {
         return enabled;
+    }
+
+    public List<InteractionLink> getLinks() {
+        return links;
+    }
+
+    /* ---------------- 分级进入留言 ---------------- */
+
+    public Map<GreetingTier, String> getGreetings() {
+        return greetings;
+    }
+
+    /** 该等级的留言；未设置返回 null */
+    public String getGreeting(GreetingTier tier) {
+        return tier != null ? greetings.get(tier) : null;
+    }
+
+    public boolean hasGreeting(GreetingTier tier) {
+        return getGreeting(tier) != null;
+    }
+
+    /** 设置留言；传 null 或空白表示清除（恢复默认提示） */
+    public void setGreeting(GreetingTier tier, String text) {
+        if (tier == null) return;
+        if (text == null || text.trim().isEmpty()) {
+            greetings.remove(tier);
+        } else {
+            greetings.put(tier, text.trim());
+        }
+    }
+
+    /* ---------------- 单方块交互权限 ---------------- */
+
+    public Map<BlockKey, BlockRule> getBlockRules() {
+        return blockRules;
+    }
+
+    /** 该方块在本领地的交互权限；没有单独设置返回 null（走领地默认规则） */
+    public BlockRule getBlockRule(BlockKey key) {
+        return key != null ? blockRules.get(key) : null;
+    }
+
+    public void putBlockRule(BlockRule rule) {
+        if (rule == null || rule.getBlock() == null) return;
+        rule.setTerritoryId(id);
+        blockRules.put(rule.getBlock(), rule);
+    }
+
+    public BlockRule removeBlockRule(BlockKey key) {
+        return key != null ? blockRules.remove(key) : null;
     }
 
     public Location getTpPoint() {

@@ -1,5 +1,6 @@
 package com.lcxws.territory.listener;
 
+import com.lcxws.territory.GreetingTier;
 import com.lcxws.territory.Territory;
 import com.lcxws.territory.TerritoryPlugin;
 import org.bukkit.Bukkit;
@@ -83,7 +84,7 @@ public class MovementListener implements Listener {
                         p.teleport(from);
                     }
                 });
-                plugin.getMessages().send(p, "banned-entry");
+                sendBlacklistMessage(p, toT);
                 continue;
             }
             sendEnterExit(p, fromT, toT);
@@ -101,7 +102,7 @@ public class MovementListener implements Listener {
         }
         World world = loc.getWorld() != null ? loc.getWorld() : Bukkit.getWorlds().get(0);
         event.setRespawnLocation(world.getSpawnLocation());
-        plugin.getMessages().send(event.getPlayer(), "banned-entry");
+        sendBlacklistMessage(event.getPlayer(), t);
     }
 
     /** 登入位置在黑名单领地内（离线期间被拉黑）：改到世界出生点 */
@@ -116,7 +117,7 @@ public class MovementListener implements Listener {
         World world = loc.getWorld() != null ? loc.getWorld() : Bukkit.getWorlds().get(0);
         event.setSpawnLocation(world.getSpawnLocation());
         Player p = event.getPlayer();
-        Bukkit.getScheduler().runTask(plugin, () -> plugin.getMessages().send(p, "banned-entry"));
+        Bukkit.getScheduler().runTask(plugin, () -> sendBlacklistMessage(p, t));
     }
 
     /* ========================= 公共 ========================= */
@@ -129,7 +130,7 @@ public class MovementListener implements Listener {
         // 黑名单禁入（黑名单优先，即使被 trust 也无效）
         if (toT != null && toT.isBlacklisted(p.getUniqueId()) && !plugin.getTerritories().bypassProtection(p)) {
             event.setCancelled(true);
-            plugin.getMessages().send(p, "banned-entry");
+            sendBlacklistMessage(p, toT);
             return;
         }
 
@@ -144,8 +145,37 @@ public class MovementListener implements Listener {
                     "%owner%", plugin.getTerritories().nameFor(fromT.getOwner()));
         }
         if (toT != null) {
-            plugin.getMessages().send(p, "entered",
-                    "%owner%", plugin.getTerritories().nameFor(toT.getOwner()));
+            sendEntryMessage(p, toT);
+        }
+    }
+
+    /**
+     * 进入提示：领主本人看到默认提示；其他人按身份（白名单 / 普通访客）看到领主自定义的留言，
+     * 该等级没有设置留言时回退到默认的“进入 %owner% 的领地”。
+     */
+    private void sendEntryMessage(Player p, Territory t) {
+        String owner = plugin.getTerritories().nameFor(t.getOwner());
+        if (!t.isOwner(p.getUniqueId())) {
+            GreetingTier tier = t.isTrusted(p.getUniqueId())
+                    ? GreetingTier.TRUSTED : GreetingTier.VISITOR;
+            String greeting = t.getGreeting(tier);
+            if (greeting != null) {
+                plugin.getMessages().sendText(p, greeting, "%owner%", owner, "%player%", p.getName());
+                return;
+            }
+        }
+        plugin.getMessages().send(p, "entered", "%owner%", owner);
+    }
+
+    /** 黑名单玩家尝试进入被拦下：优先发送领主写给黑名单的留言 */
+    private void sendBlacklistMessage(Player p, Territory t) {
+        String greeting = t.getGreeting(GreetingTier.BLACKLIST);
+        if (greeting != null) {
+            plugin.getMessages().sendText(p, greeting,
+                    "%owner%", plugin.getTerritories().nameFor(t.getOwner()),
+                    "%player%", p.getName());
+        } else {
+            plugin.getMessages().send(p, "banned-entry");
         }
     }
 
