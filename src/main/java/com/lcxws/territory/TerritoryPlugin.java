@@ -3,10 +3,12 @@ package com.lcxws.territory;
 import com.lcxws.territory.api.TerritoryAPIImpl;
 import com.lcxws.territory.api.TerritoryAPIProvider;
 import com.lcxws.territory.command.ResCommand;
+import com.lcxws.territory.listener.BlockRuleListener;
 import com.lcxws.territory.listener.GuiListener;
 import com.lcxws.territory.listener.LinkListener;
 import com.lcxws.territory.listener.MovementListener;
 import com.lcxws.territory.listener.ProtectionListener;
+import com.lcxws.territory.manager.ChatInputManager;
 import com.lcxws.territory.manager.EconomyHook;
 import com.lcxws.territory.manager.Messages;
 import com.lcxws.territory.manager.TerritoryManager;
@@ -34,6 +36,8 @@ public class TerritoryPlugin extends JavaPlugin {
     private ResCommand resCommand;
     private GuiListener guiListener;
     private LinkListener linkListener;
+    private BlockRuleListener blockRuleListener;
+    private ChatInputManager chatInput;
     private TerritoryAPIImpl api;
 
     /** /res view 边界粒子任务：玩家 -> 任务 */
@@ -46,6 +50,8 @@ public class TerritoryPlugin extends JavaPlugin {
         territoryManager = new TerritoryManager(this);
         territoryManager.load();
         linkListener = new LinkListener(this);
+        blockRuleListener = new BlockRuleListener(this);
+        chatInput = new ChatInputManager(this);
         economy = new EconomyHook(this);
 
         // 注册对外 API（ServicesManager 与 TerritoryAPIProvider.get() 均可获取）
@@ -55,6 +61,8 @@ public class TerritoryPlugin extends JavaPlugin {
         Bukkit.getPluginManager().registerEvents(new ProtectionListener(this), this);
         Bukkit.getPluginManager().registerEvents(new MovementListener(this), this);
         Bukkit.getPluginManager().registerEvents(linkListener, this);
+        Bukkit.getPluginManager().registerEvents(blockRuleListener, this);
+        Bukkit.getPluginManager().registerEvents(chatInput, this);
         guiListener = new GuiListener(this);
         Bukkit.getPluginManager().registerEvents(guiListener, this);
         Bukkit.getPluginManager().registerEvents(new SessionListener(), this);
@@ -109,6 +117,14 @@ public class TerritoryPlugin extends JavaPlugin {
         return linkListener;
     }
 
+    public BlockRuleListener getBlockRuleListener() {
+        return blockRuleListener;
+    }
+
+    public ChatInputManager getChatInput() {
+        return chatInput;
+    }
+
     public TerritoryManager getTerritories() {
         return territoryManager;
     }
@@ -127,6 +143,9 @@ public class TerritoryPlugin extends JavaPlugin {
         public void onJoin(PlayerJoinEvent event) {
             Player p = event.getPlayer();
             territoryManager.cacheName(p.getUniqueId(), p.getName());
+            // 上线提醒：送达最近的未读访客留言（下一 tick，避免与进服提示挤在一起）
+            Bukkit.getScheduler().runTask(TerritoryPlugin.this,
+                    () -> territoryManager.deliverMailOnJoin(p));
         }
 
         @EventHandler

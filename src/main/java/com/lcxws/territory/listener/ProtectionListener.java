@@ -1,5 +1,6 @@
 package com.lcxws.territory.listener;
 
+import com.lcxws.territory.BlockRule;
 import com.lcxws.territory.Module;
 import com.lcxws.territory.Territory;
 import com.lcxws.territory.TerritoryPlugin;
@@ -117,7 +118,8 @@ public class ProtectionListener implements Listener {
         deny(p, t);
     }
 
-    /** 访客：不能踩压力板/踩农田（PHYSICAL），不能使用门/按钮/箱子等一切右键交互 */
+    /** 访客：不能踩压力板/踩农田（PHYSICAL），不能使用门/按钮/箱子等一切右键交互。
+     *  单个方块若设置了交互权限，则以该方块自己的规则为准（见 BlockRule）。 */
     @EventHandler(ignoreCancelled = true)
     public void onInteract(PlayerInteractEvent event) {
         Action action = event.getAction();
@@ -126,9 +128,31 @@ public class ProtectionListener implements Listener {
         if (block == null) return;
         Player p = event.getPlayer();
         Territory t = tAt(block.getLocation());
-        if (t == null || trusted(p, t)) return;
-        // 右键会主手/副手各触发一次，副手直接忽略避免重复提示
-        if (action == Action.RIGHT_CLICK_BLOCK && event.getHand() == EquipmentSlot.OFF_HAND) return;
+        if (t == null) return;
+        if (plugin.getTerritories().bypassProtection(p)) return;
+
+        // 右键会主手/副手各触发一次，副手只取消、不重复提示
+        boolean offHand = action == Action.RIGHT_CLICK_BLOCK && event.getHand() == EquipmentSlot.OFF_HAND;
+
+        BlockRule rule = blockRuleAt(t, block);
+        if (rule != null) {
+            if (rule.getAccess().allows(t, p.getUniqueId())) return;
+            event.setCancelled(true);
+            if (!offHand) {
+                if (t.isBlacklisted(p.getUniqueId())) {
+                    // 黑名单优先级最高：方块规则写得再开放也不放行
+                    plugin.getMessages().send(p, "banned-entry");
+                } else {
+                    plugin.getMessages().send(p, "block-access-denied",
+                            "%access%", rule.getAccess().display,
+                            "%owner%", plugin.getTerritories().nameFor(t.getOwner()));
+                }
+            }
+            return;
+        }
+
+        if (t.isTrusted(p.getUniqueId())) return;
+        if (offHand) return;
         // 访客保留的只读交互：末影箱（私人空间）、讲台（阅读）
         if (action == Action.RIGHT_CLICK_BLOCK) {
             Material m = block.getType();
@@ -136,6 +160,12 @@ public class ProtectionListener implements Listener {
         }
         event.setCancelled(true);
         deny(p, t);
+    }
+
+    /** 该方块在当前领地内的单独交互权限；功能关闭或未设置时返回 null（走默认规则） */
+    private BlockRule blockRuleAt(Territory t, Block block) {
+        if (!plugin.getConfig().getBoolean("block-rules.enabled", true)) return null;
+        return t.getBlockRule(BlockRule.keyOf(block));
     }
 
     @EventHandler(ignoreCancelled = true)

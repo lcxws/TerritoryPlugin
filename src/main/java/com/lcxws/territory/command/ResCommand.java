@@ -1,6 +1,9 @@
 package com.lcxws.territory.command;
 
+import com.lcxws.territory.BlockAccess;
 import com.lcxws.territory.BlockKey;
+import com.lcxws.territory.BlockRule;
+import com.lcxws.territory.GreetingTier;
 import com.lcxws.territory.InteractionLink;
 import com.lcxws.territory.Module;
 import com.lcxws.territory.Territory;
@@ -16,6 +19,7 @@ import org.bukkit.command.TabCompleter;
 import org.bukkit.entity.Player;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
 
@@ -29,11 +33,21 @@ public class ResCommand implements CommandExecutor, TabCompleter {
 
     private static final List<String> PLAYER_SUBS = List.of(
             "claim", "unclaim", "info", "list", "tp", "settp",
-            "trust", "untrust", "ban", "unban", "gui", "view", "link", "admin");
+            "trust", "untrust", "ban", "unban", "gui", "view", "link", "greet", "block", "msg", "admin");
     private static final List<String> ADMIN_SUBS = List.of(
             "whoami", "reload", "list", "info", "delete", "deletechunk");
     private static final List<String> LINK_SUBS = List.of(
             "add", "list", "remove", "mode", "enable", "disable", "cancel");
+    private static final List<String> GREET_SUBS = List.of(
+            "set", "clear", "list", "help");
+    private static final List<String> BLOCK_SUBS = List.of(
+            "add", "list", "remove", "mode", "cancel", "help");
+    private static final List<String> MSG_SUBS = List.of(
+            "send", "inbox", "read", "clear", "help");
+    private static final List<String> GREET_TIERS = List.of(
+            "trusted", "visitor", "blacklist");
+    private static final List<String> BLOCK_ACCESSES = List.of(
+            "owner", "trusted", "public");
 
     private final TerritoryPlugin plugin;
 
@@ -76,6 +90,9 @@ public class ResCommand implements CommandExecutor, TabCompleter {
             case "unban" -> modifyList(p, args, false, true);
             case "view" -> Actions.view(plugin, p);
             case "link" -> linkCommand(p, args);
+            case "greet" -> greetCommand(p, args);
+            case "block" -> blockCommand(p, args);
+            case "msg" -> msgCommand(p, args);
             case "admin" -> adminCommand(sender, p, args);
             default -> help(p);
         }
@@ -244,6 +261,258 @@ public class ResCommand implements CommandExecutor, TabCompleter {
 
     private static String formatLink(InteractionLink link) {
         return formatKey(link.getSource()) + " -> " + formatKey(link.getTarget());
+    }
+
+    /* ========================= 分级进入留言 ========================= */
+
+    private void greetCommand(Player p, String[] args) {
+        if (args.length < 2) {
+            Territory t = ownTerritory(p);
+            if (t != null) plugin.getGui().openGreetings(p, t);
+            return;
+        }
+        String action = args[1].toLowerCase();
+        if (!action.equals("set") && !action.equals("clear") && !action.equals("list")) {
+            greetUsage(p);
+            return;
+        }
+        Territory t = ownTerritory(p);
+        if (t == null) return;
+
+        if (action.equals("list")) {
+            greetList(p, t);
+            return;
+        }
+        if (args.length < 3) {
+            greetUsage(p);
+            return;
+        }
+        GreetingTier tier = GreetingTier.byName(args[2]);
+        if (tier == null) {
+            plugin.getMessages().send(p, "greet-tier-invalid");
+            return;
+        }
+        if (action.equals("clear")) {
+            if (!t.hasGreeting(tier)) {
+                plugin.getMessages().send(p, "greet-not-set", "%tier%", tier.display);
+                return;
+            }
+            t.setGreeting(tier, null);
+            plugin.getTerritories().markDirty();
+            plugin.getMessages().send(p, "greet-cleared", "%tier%", tier.display);
+            return;
+        }
+        if (args.length < 4) {
+            greetUsage(p);
+            return;
+        }
+        String text = String.join(" ", Arrays.copyOfRange(args, 3, args.length)).trim();
+        int max = plugin.getConfig().getInt("greeting.max-length", 160);
+        if (text.length() > max) {
+            plugin.getMessages().send(p, "greet-too-long", "%max%", String.valueOf(max));
+            return;
+        }
+        t.setGreeting(tier, text);
+        plugin.getTerritories().markDirty();
+        plugin.getMessages().send(p, "greet-saved", "%tier%", tier.display);
+    }
+
+    private void greetList(Player p, Territory t) {
+        plugin.getMessages().sendPlain(p, "greet-list-header");
+        for (GreetingTier tier : GreetingTier.values()) {
+            String text = t.getGreeting(tier);
+            plugin.getMessages().send(p, "greet-list-item",
+                    "%tier%", tier.display,
+                    "%text%", text != null ? text : "（默认提示）");
+        }
+    }
+
+    private void greetUsage(Player p) {
+        p.sendMessage("§6===== 分级进入留言 =====");
+        p.sendMessage("§e/res greet §7- 打开留言设置 GUI");
+        p.sendMessage("§e/res greet set <trusted|visitor|blacklist> <留言> §7- 设置");
+        p.sendMessage("§e/res greet clear <trusted|visitor|blacklist> §7- 清除");
+        p.sendMessage("§e/res greet list §7- 查看当前留言");
+        p.sendMessage("§8占位符: %owner% 领主, %player% 玩家；用 \\n 换行");
+    }
+
+    /* ========================= 单方块交互权限 ========================= */
+
+    private void blockCommand(Player p, String[] args) {
+        if (!plugin.getConfig().getBoolean("block-rules.enabled", true)) {
+            plugin.getMessages().send(p, "block-disabled");
+            return;
+        }
+        if (args.length < 2) {
+            Territory t = ownTerritory(p);
+            if (t != null) plugin.getGui().openBlocks(p, t);
+            return;
+        }
+        String action = args[1].toLowerCase();
+        if (action.equals("cancel")) {
+            plugin.getBlockRuleListener().cancelSelection(p, true);
+            return;
+        }
+        if (action.equals("add")) {
+            BlockAccess access = args.length >= 3
+                    ? BlockAccess.byName(args[2])
+                    : BlockAccess.byName(plugin.getConfig().getString("block-rules.default-access", "PUBLIC"));
+            if (access == null) {
+                plugin.getMessages().send(p, "block-access-invalid");
+                return;
+            }
+            plugin.getBlockRuleListener().beginSelection(p, access, false);
+            return;
+        }
+        Territory t = ownTerritory(p);
+        if (t == null) return;
+        List<BlockRule> rules = new ArrayList<>(t.getBlockRules().values());
+        switch (action) {
+            case "list" -> blockList(p, rules);
+            case "remove" -> {
+                int index = parseBlockIndex(p, args, rules);
+                if (index < 0) return;
+                BlockRule rule = rules.get(index);
+                plugin.getTerritories().removeBlockRule(t, rule);
+                plugin.getMessages().send(p, "block-removed", "%block%", formatKey(rule.getBlock()));
+            }
+            case "mode" -> {
+                if (args.length < 4) {
+                    blockUsage(p);
+                    return;
+                }
+                int index = parseBlockIndex(p, args, rules);
+                if (index < 0) return;
+                BlockAccess access = BlockAccess.byName(args[3]);
+                if (access == null) {
+                    plugin.getMessages().send(p, "block-access-invalid");
+                    return;
+                }
+                BlockRule rule = rules.get(index);
+                rule.setAccess(access);
+                plugin.getTerritories().markDirty();
+                plugin.getMessages().send(p, "block-access-changed",
+                        "%block%", formatKey(rule.getBlock()), "%access%", access.display);
+            }
+            default -> blockUsage(p);
+        }
+    }
+
+    private int parseBlockIndex(Player p, String[] args, List<BlockRule> rules) {
+        if (args.length < 3) {
+            blockUsage(p);
+            return -1;
+        }
+        int index;
+        try {
+            index = Integer.parseInt(args[2]);
+        } catch (NumberFormatException ex) {
+            plugin.getMessages().send(p, "block-bad-index");
+            return -1;
+        }
+        if (index < 1 || index > rules.size()) {
+            plugin.getMessages().send(p, "block-bad-index");
+            return -1;
+        }
+        return index - 1;
+    }
+
+    private void blockList(Player p, List<BlockRule> rules) {
+        if (rules.isEmpty()) {
+            plugin.getMessages().send(p, "block-none");
+            return;
+        }
+        plugin.getMessages().sendPlain(p, "block-list-header");
+        int i = 1;
+        for (BlockRule rule : rules) {
+            plugin.getMessages().send(p, "block-list-item",
+                    "%index%", String.valueOf(i++),
+                    "%block%", formatKey(rule.getBlock()),
+                    "%access%", rule.getAccess().display);
+        }
+    }
+
+    private void blockUsage(Player p) {
+        p.sendMessage("§6===== 方块交互权限 =====");
+        p.sendMessage("§e/res block §7- 打开方块权限 GUI");
+        p.sendMessage("§e/res block add [owner|trusted|public] §7- 选权限后右键方块");
+        p.sendMessage("§e/res block list §7- 查看已设置的方块");
+        p.sendMessage("§e/res block mode <序号> <owner|trusted|public> §7- 修改权限");
+        p.sendMessage("§e/res block remove <序号> §7- 删除");
+        p.sendMessage("§e/res block cancel §7- 取消选方块");
+    }
+
+    /** 当前脚下属于自己（领主）的领地；否则给出提示并返回 null */
+    private Territory ownTerritory(Player p) {
+        Territory t = plugin.getTerritories().getAt(p.getLocation());
+        if (t == null) {
+            plugin.getMessages().send(p, "not-in-territory");
+            return null;
+        }
+        if (!t.isOwner(p.getUniqueId())) {
+            plugin.getMessages().send(p, "not-owner");
+            return null;
+        }
+        return t;
+    }
+
+    /* ========================= 访客留言 ========================= */
+
+    private void msgCommand(Player p, String[] args) {
+        if (!plugin.getConfig().getBoolean("mailbox.enabled", true)) {
+            plugin.getMessages().send(p, "msg-disabled");
+            return;
+        }
+        if (args.length < 2) {
+            msgUsage(p);
+            return;
+        }
+        String action = args[1].toLowerCase();
+        if (action.equals("inbox")) {
+            plugin.getGui().openMailbox(p);
+            return;
+        }
+        if (action.equals("read")) {
+            int changed = plugin.getTerritories().markAllRead(p.getUniqueId());
+            plugin.getMessages().send(p, "msg-marked-read", "%count%", String.valueOf(changed));
+            return;
+        }
+        if (action.equals("clear")) {
+            int changed = plugin.getTerritories().clearRead(p.getUniqueId());
+            plugin.getMessages().send(p, "msg-cleared", "%count%", String.valueOf(changed));
+            return;
+        }
+        if (action.equals("help")) {
+            msgUsage(p);
+            return;
+        }
+        int start = action.equals("send") ? 2 : 1;
+        if (args.length <= start) {
+            msgUsage(p);
+            return;
+        }
+        Territory t = plugin.getTerritories().getAt(p.getLocation());
+        if (t == null) {
+            plugin.getMessages().send(p, "msg-need-other-territory");
+            return;
+        }
+        String text = String.join(" ", Arrays.copyOfRange(args, start, args.length)).trim();
+        String err = plugin.getTerritories().sendMessage(p, t, text);
+        if (err == null) {
+            plugin.getMessages().send(p, "msg-sent",
+                    "%owner%", plugin.getTerritories().nameFor(t.getOwner()));
+        } else {
+            Actions.sendMailError(plugin, p, err);
+        }
+    }
+
+    private void msgUsage(Player p) {
+        p.sendMessage("§6===== 访客留言 =====");
+        p.sendMessage("§e/res msg <留言> §7- 给所在领地的主人留言");
+        p.sendMessage("§e/res msg send <留言> §7- 同上（留言以 inbox/read/clear 开头时用）");
+        p.sendMessage("§e/res msg inbox §7- 查看别人给你的留言");
+        p.sendMessage("§e/res msg read §7- 全部标为已读");
+        p.sendMessage("§e/res msg clear §7- 清理已读留言");
     }
 
     /* ========================= 信息 / 列表 ========================= */
@@ -473,6 +742,9 @@ public class ResCommand implements CommandExecutor, TabCompleter {
             case "gui" -> "territory.command.gui";
             case "view" -> "territory.command.view";
             case "link" -> "territory.command.link";
+            case "greet" -> "territory.command.greet";
+            case "block" -> "territory.command.block";
+            case "msg" -> "territory.command.msg";
             default -> null;
         };
     }
@@ -508,6 +780,18 @@ public class ResCommand implements CommandExecutor, TabCompleter {
                 for (String s : LINK_SUBS) {
                     if (s.startsWith(args[1].toLowerCase())) result.add(s);
                 }
+            } else if (sub.equals("greet")) {
+                for (String s : GREET_SUBS) {
+                    if (s.startsWith(args[1].toLowerCase())) result.add(s);
+                }
+            } else if (sub.equals("block")) {
+                for (String s : BLOCK_SUBS) {
+                    if (s.startsWith(args[1].toLowerCase())) result.add(s);
+                }
+            } else if (sub.equals("msg")) {
+                for (String s : MSG_SUBS) {
+                    if (s.startsWith(args[1].toLowerCase())) result.add(s);
+                }
             } else if (sub.equals("admin")) {
                 for (String s : ADMIN_SUBS) {
                     if (s.startsWith(args[1].toLowerCase())) result.add(s);
@@ -535,6 +819,32 @@ public class ResCommand implements CommandExecutor, TabCompleter {
             for (Player online : Bukkit.getOnlinePlayers()) {
                 if (online.getName().toLowerCase().startsWith(args[2].toLowerCase())) {
                     result.add(online.getName());
+                }
+            }
+        } else if (args.length == 3 && args[0].equalsIgnoreCase("greet")
+                && (args[1].equalsIgnoreCase("set") || args[1].equalsIgnoreCase("clear"))) {
+            for (String s : GREET_TIERS) {
+                if (s.startsWith(args[2].toLowerCase())) result.add(s);
+            }
+        } else if (args.length == 3 && args[0].equalsIgnoreCase("block")
+                && args[1].equalsIgnoreCase("add")) {
+            for (String s : BLOCK_ACCESSES) {
+                if (s.startsWith(args[2].toLowerCase())) result.add(s);
+            }
+        } else if (args.length == 4 && args[0].equalsIgnoreCase("block")
+                && args[1].equalsIgnoreCase("mode")) {
+            for (String s : BLOCK_ACCESSES) {
+                if (s.startsWith(args[3].toLowerCase())) result.add(s);
+            }
+        } else if (args.length == 3 && args[0].equalsIgnoreCase("block")
+                && (args[1].equalsIgnoreCase("remove") || args[1].equalsIgnoreCase("mode"))) {
+            Player player = sender instanceof Player pl ? pl : null;
+            if (player != null) {
+                Territory t = plugin.getTerritories().getAt(player.getLocation());
+                if (t != null) {
+                    for (int i = 1; i <= t.getBlockRules().size(); i++) {
+                        result.add(String.valueOf(i));
+                    }
                 }
             }
         }

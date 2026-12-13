@@ -108,6 +108,9 @@ public class LinkListener implements Listener {
         }
 
         cancelSelection(p, false);
+        // 两种“选方块”模式互斥：开始绑定链接时取消可能存在的方块权限选择
+        BlockRuleListener blockRules = plugin.getBlockRuleListener();
+        if (blockRules != null) blockRules.cancelSelection(p, false);
         Pending pend = new Pending(fromGui);
         pending.put(p.getUniqueId(), pend);
         scheduleTimeout(p, pend);

@@ -132,6 +132,21 @@ public final class Actions {
         });
     }
 
+    /* ========================= 访客留言 ========================= */
+
+    /** 把 TerritoryManager.sendMessage 返回的错误 key 转成玩家提示 */
+    public static void sendMailError(TerritoryPlugin plugin, Player p, String err) {
+        if (err == null) return;
+        int idx = err.indexOf(':');
+        String key = idx >= 0 ? err.substring(0, idx) : err;
+        String param = idx >= 0 ? err.substring(idx + 1) : "";
+        switch (key) {
+            case "msg-too-long", "msg-mailbox-full" -> plugin.getMessages().send(p, key, "%max%", param);
+            case "msg-cooldown" -> plugin.getMessages().send(p, key, "%seconds%", param);
+            default -> plugin.getMessages().send(p, key);
+        }
+    }
+
     /* ========================= 传送 ========================= */
 
     public static void setTp(TerritoryPlugin plugin, Player p) {

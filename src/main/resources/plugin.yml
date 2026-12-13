@@ -1,9 +1,9 @@
 name: Territory
-version: 1.7.0-beta
+version: 1.8.0-beta
 main: com.lcxws.territory.TerritoryPlugin
 api-version: '1.20'
 authors: [Lcxws]
-description: 轻量级区块领地插件（Bukkit 1.20–1.21.x），按区块购买圈地，支持黑/白名单、进阶保护模块与交互链接。
+description: 轻量级区块领地插件（Bukkit 1.20–1.21.x），按区块购买圈地，支持黑/白名单、分级进入留言、单方块交互权限、进阶保护模块与交互链接。
 softdepend:
   - EconomyPlugin
   - Vault
@@ -44,6 +44,15 @@ permissions:
     default: true
   territory.command.link:
     description: 允许 /res link 管理领地交互链接（远程开关门）
+    default: true
+  territory.command.greet:
+    description: 允许 /res greet 设置领地分级进入留言
+    default: true
+  territory.command.block:
+    description: 允许 /res block 设置单方块交互权限
+    default: true
+  territory.command.msg:
+    description: 允许 /res msg 给领地主人留言、查看自己的留言箱
     default: true
   territory.admin:
     description: 允许 /res admin 管理命令（等同 config 超管名单，默认关闭）

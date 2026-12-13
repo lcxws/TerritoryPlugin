@@ -36,6 +36,33 @@ module-prices:
 # 进出领地聊天提示
 entry-exit-messages: true
 
+# 分级进入留言：领主可通过 /res greet 或 领地菜单 → 进入留言 分别设置
+# 白名单 / 普通访客 / 黑名单 三种身份看到的进入提示（未设置则用默认提示）
+greeting:
+  # 单条留言最大长度（字符）
+  max-length: 160
+
+# 单方块交互权限：给某一个门/按钮/箱子/工作台单独设置右键权限
+block-rules:
+  enabled: true
+  # 每个领地最多几条（-1 = 不限制）
+  max-per-territory: 16
+  # 新建时的默认权限：OWNER（仅领主）/ TRUSTED（白名单）/ PUBLIC（所有人）
+  default-access: PUBLIC
+
+# 访客留言：非领主玩家在领地内给领主留言（/res msg 或 领地菜单 → 给领主留言）
+# 留言存放在领主（主人）名下，上线时提醒；领地拆分/放弃不会丢失留言
+mailbox:
+  enabled: true
+  # 每位领主最多保留多少条（-1 = 不限制）
+  max-per-owner: 50
+  # 单条留言最大长度（字符）
+  max-length: 120
+  # 同一玩家给同一领主的留言冷却（秒）
+  cooldown-seconds: 60
+  # 领主上线时直接送达最近几条未读留言（0 = 只提示未读数量）
+  deliver-on-join-max: 3
+
 # /res view 边界粒子渲染
 view-particle-seconds: 30
 view-radius-chunks: 2
@@ -88,6 +115,7 @@ messages:
   unclaim-not-owner: "&c只有领主可以放弃区块。"
   unclaim-success: "&a已放弃该区块，退款 &e%refund%&a，余额 &e%balance%&a。"
   modules-lost-note: "&e注意：领地已全部拆除，此前购买的进阶保护模块随之失效。"
+  split-modules-note: "&e注意：领地被拆分成多块，拆出的新领地不继承已购保护模块。"
   entered: "&a▶ 进入 &e%owner% &a的领地"
   left: "&7◁ 离开 &e%owner% &7的领地"
   banned-entry: "&c你被禁止进入该领地。"
@@ -167,6 +195,51 @@ messages:
   link-list-header: "&6===== 当前领地的交互链接 ====="
   link-list-item: "&e#%index% &7| %source% &7→ %target% &7| %mode% &7| 自动关门: %auto% &7| %status%"
   link-none: "&c当前领地还没有交互链接。"
+  greet-prompt: "&e请在聊天栏输入 &f%tier% &e的进入留言（支持 & 颜色码，输入 &f- &e清除，输入 &fcancel &e取消；最多 %max% 字）。"
+  greet-saved: "&a已保存 &e%tier% &a的进入留言。"
+  greet-cleared: "&e已清除 &e%tier% &e的进入留言（恢复默认进入提示）。"
+  greet-not-set: "&e%tier% &e等级还没有设置进入留言。"
+  greet-edit-cancelled: "&7已取消留言编辑。"
+  greet-too-long: "&c留言太长了（最多 &e%max% &c个字符）。"
+  greet-tier-invalid: "&c等级只能是 trusted（白名单）/ visitor（普通访客）/ blacklist（黑名单）。"
+  greet-list-header: "&6===== 分级进入留言 ====="
+  greet-list-item: "&7%tier%&8: &f%text%"
+  input-timeout: "&e输入已超时，请重新打开界面设置。"
+  block-disabled: "&c方块交互权限功能已在配置中关闭。"
+  block-need-own-territory: "&c请站在自己的领地内设置方块交互权限。"
+  block-select-prompt: "&a请右键自己领地内要设置为 &e%access% &a的方块（潜行右键取消，60秒内有效）。"
+  block-invalid: "&c这个方块没有可交互行为，不能设置交互权限（请选门/按钮/箱子/工作台等）。"
+  block-target-not-own: "&c目标方块必须位于自己的领地内。"
+  block-limit: "&c该领地的方块权限条目已达上限（&e%max%&c）。"
+  block-duplicate: "&e这个方块已经设置过交互权限了，可在列表中修改。"
+  block-created: "&a已设置方块交互权限：&e%block% &a→ &e%access%&a。"
+  block-removed: "&a已删除方块交互权限：&e%block%"
+  block-access-changed: "&a已将 &e%block% &a的交互权限改为 &e%access%&a。"
+  block-access-denied: "&c这个方块仅限 &e%access% &c交互（领主: %owner%）。"
+  block-access-invalid: "&c权限等级只能是 owner（仅领主）/ trusted（白名单）/ public（所有人）。"
+  block-cancelled: "&7已取消方块选择。"
+  block-timeout: "&e方块选择已超时（60秒）。"
+  block-bad-index: "&c条目序号不存在，用 /res block list 查看。"
+  block-none: "&c当前领地还没有单独设置的方块交互权限。"
+  block-list-header: "&6===== 方块交互权限 ====="
+  block-list-item: "&e#%index% &7| %block% &7| %access%"
+  msg-use-command: "&e请使用命令 &f/res msg <留言> &e给 &f%owner% &e留言（最多 %max% 字）。"
+  msg-sent: "&a留言已发送给 &e%owner%&a。"
+  msg-too-long: "&c留言太长了（最多 &e%max% &c个字符）。"
+  msg-cooldown: "&e留言太频繁，请 &f%seconds% &e秒后再试。"
+  msg-mailbox-full: "&c对方的留言箱已满（&e%max% &c条），请稍后再试。"
+  msg-blacklisted: "&c你被该领地拉黑，不能给领主留言。"
+  msg-self: "&c不能给自己的领地留言。"
+  msg-disabled: "&c访客留言功能已在配置中关闭。"
+  msg-need-other-territory: "&c请站在别人的领地内再留言。"
+  msg-invalid: "&c留言内容不能为空。"
+  msg-received: "&e[访客留言] &f%player%&7（%territory%）: &f%text%"
+  msg-join-header: "&6你有 &e%count% &6条未读访客留言，使用 &e/res msg inbox &6查看。"
+  msg-marked-read: "&a已把 &e%count% &a条留言标为已读。"
+  msg-marked-one-read: "&a该留言已标为已读。"
+  msg-marked-one-unread: "&e该留言已标为未读。"
+  msg-cleared: "&a已清理 &e%count% &a条已读留言。"
+  msg-deleted: "&c已删除该留言。"
   help:
     - "&6===== 领地命令 /res（/land） ====="
     - "&e/res &7- 打开领地菜单 GUI（推荐）"
@@ -182,4 +255,7 @@ messages:
     - "&e/res unban <玩家> &7- 移出黑名单"
     - "&e/res view &7- 显示领地边界粒子（30秒）"
     - "&e/res link &7- 交互链接：外部按钮远程控制领地内的门"
+    - "&e/res greet &7- 分级进入留言（白名单/访客/黑名单）"
+    - "&e/res block &7- 单方块交互权限（门/按钮/箱子单独设置）"
+    - "&e/res msg <留言> &7- 给所在领地的主人留言（/res msg inbox 查看）"
     - "&e/res admin &7- 超级管理员命令"
